@@ -1,0 +1,19 @@
+{
+  "name": "ev-charging-reservation-engine",
+  "version": "1.0.0",
+  "description": "High-Concurrency EV Charging Reservation & Dynamic Queue Engine",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test_concurrency.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.1",
+    "ioredis": "^6.1.0",
+    "socket.io": "^4.8.1"
+  }
+}

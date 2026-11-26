@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EV Charging Reservation & Dynamic Queue Engine</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/socket.io/socket.io.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen p-6 font-sans">
+  <div class="max-w-6xl mx-auto space-y-6">
+    <div class="flex flex-col md:flex-row md:items-center md:justify-between border-b border-slate-800 pb-4 gap-4">
+      <div>
+        <h1 class="text-2xl font-bold text-emerald-400">High-Concurrency EV Charging & Dynamic Queue Engine</h1>
+        <p class="text-sm text-slate-400">Tier-1 Redis Atomic Lua Locking + Tier-2 Context-Aware SoC Priority Dispatch</p>
+      </div>
+      <div class="flex gap-3">
+        <button onclick="simulateBurst()" class="bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold px-4 py-2 rounded-lg text-sm transition">
+          Fire 50-Req Concurrency Burst
+        </button>
+        <button onclick="resetSystem()" class="bg-slate-800 hover:bg-slate-700 text-slate-200 px-4 py-2 rounded-lg text-sm transition">
+          Reset All Locks
+        </button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div class="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+        <div class="text-xs text-slate-400 uppercase">Total Requests</div>
+        <div id="m-total" class="text-2xl font-bold mt-1">0</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+        <div class="text-xs text-slate-400 uppercase">Atomic Locks Granted</div>
+        <div id="m-granted" class="text-2xl font-bold text-emerald-400 mt-1">0</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+        <div class="text-xs text-slate-400 uppercase">Conflicts Blocked (409)</div>
+        <div id="m-rejected" class="text-2xl font-bold text-rose-400 mt-1">0</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+        <div class="text-xs text-slate-400 uppercase">Double-Booking Rate</div>
+        <div class="text-2xl font-bold text-cyan-400 mt-1">0.0%</div>
+      </div>
+    </div>
+
+    <div>
+      <h2 class="text-lg font-semibold mb-3 text-slate-200">Tier 1: Hardware Digital Twin (OCPP 2.0.1 Charger Bays & TTL Recycler)</h2>
+      <div id="bays-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"></div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+        <h3 class="font-semibold text-slate-200 mb-3">Inject Incoming EV Telemetry</h3>
+        <form onsubmit="addVehicle(event)" class="space-y-3 text-sm">
+          <div>
+            <label class="block text-slate-400 mb-1">Vehicle ID</label>
+            <input id="v-id" type="text" placeholder="EV-AP37-999" required class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <div>
+              <label class="block text-slate-400 mb-1">SoC (%)</label>
+              <input id="v-soc" type="number" min="1" max="100" value="12" required class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Wait (m)</label>
+              <input id="v-wait" type="number" min="0" value="10" required class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Delay (m)</label>
+              <input id="v-delay" type="number" min="0" value="0" required class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </div>
+          </div>
+          <button type="submit" class="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2 rounded-lg transition">
+            Enqueue & Re-Rank
+          </button>
+        </form>
+      </div>
+
+      <div class="lg:col-span-2 bg-slate-900 border border-slate-800 p-5 rounded-xl">
+        <div class="flex justify-between items-center mb-3">
+          <h3 class="font-semibold text-slate-200">Tier 2: Dynamic Priority Dispatch Queue</h3>
+          <span class="text-xs text-slate-400">Score = (100 - SoC)×1.5 + Wait×2.0 - Delay×1.2</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-sm">
+            <thead class="text-xs text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="py-2">Rank</th>
+                <th class="py-2">Vehicle ID</th>
+                <th class="py-2">SoC</th>
+                <th class="py-2">Wait</th>
+                <th class="py-2">ETA Delay</th>
+                <th class="py-2">Priority Score</th>
+              </tr>
+            </thead>
+            <tbody id="queue-body" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const socket = io();
+
+    socket.on('state_update', ({ bays, queue, metrics }) => {
+      document.getElementById('m-total').textContent = metrics.totalRequests;
+      document.getElementById('m-granted').textContent = metrics.locksGranted;
+      document.getElementById('m-rejected').textContent = metrics.conflictsRejected;
+
+      const grid = document.getElementById('bays-grid');
+      grid.innerHTML = bays.map(b => {
+        const isAvail = b.status === 'AVAILABLE';
+        return `
+          <div class="bg-slate-900 border ${isAvail ? 'border-emerald-500/40' : 'border-amber-500/50'} p-4 rounded-xl flex flex-col justify-between">
+            <div>
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-base">${b.id}</span>
+                <span class="text-xs px-2 py-0.5 rounded-full ${isAvail ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${b.status}</span>
+              </div>
+              <p class="text-xs text-slate-400 mt-1">${b.powerKw} kW • ${b.connector}</p>
+              <p class="text-xs mt-3 text-slate-300">${b.vehicleId ? `Locked by: <b>${b.vehicleId}</b> (${b.ttlRemaining}s TTL)` : 'Ready for atomic claim'}</p>
+            </div>
+            <button onclick="reserveBay('${b.id}')" ${!isAvail ? 'disabled' : ''} class="mt-4 w-full py-1.5 rounded-lg text-xs font-semibold ${isAvail ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950' : 'bg-slate-800 text-slate-500 cursor-not-allowed'}">
+              ${isAvail ? 'Claim Atomic Slot (15s TTL)' : 'Locked'}
+            </button>
+          </div>
+        `;
+      }).join('');
+
+      const tbody = document.getElementById('queue-body');
+      tbody.innerHTML = queue.map((v, i) => `
+        <tr>
+          <td class="py-2.5 font-bold text-emerald-400">#${i + 1}</td>
+          <td class="py-2.5 font-medium">${v.vehicleId}</td>
+          <td class="py-2.5 ${v.soc < 15 ? 'text-rose-400 font-bold' : ''}">${v.soc}%</td>
+          <td class="py-2.5">${v.waitMinutes}m</td>
+          <td class="py-2.5">${v.etaDelay}m</td>
+          <td class="py-2.5 font-bold text-cyan-300">${v.priorityScore}</td>
+        </tr>
+      `).join('');
+    });
+
+    async function reserveBay(bayId) {
+      await fetch('/api/reserve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bayId, vehicleId: `DASH-EV-${Math.floor(Math.random()*900+100)}`, ttlSeconds: 15 })
+      });
+    }
+
+    async function simulateBurst() {
+      await fetch('/api/reset', { method: 'POST' });
+      const calls = Array.from({ length: 50 }, (_, i) =>
+        fetch('/api/reserve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bayId: 'BAY-01', vehicleId: `BURST-${i + 1}`, ttlSeconds: 15 })
+        })
+      );
+      await Promise.all(calls);
+    }
+
+    async function resetSystem() {
+      await fetch('/api/reset', { method: 'POST' });
+    }
+
+    async function addVehicle(e) {
+      e.preventDefault();
+      await fetch('/api/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vehicleId: document.getElementById('v-id').value,
+          soc: document.getElementById('v-soc').value,
+          waitMinutes: document.getElementById('v-wait').value,
+          etaDelay: document.getElementById('v-delay').value
+        })
+      });
+      document.getElementById('v-id').value = '';
+    }
+  </script>
+</body>
+</html>
